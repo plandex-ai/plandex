@@ -14,6 +14,80 @@ import (
 	"github.com/jmoiron/sqlx"
 )
 
+// readPlanSettingsFile reads and decodes a plan settings file.
+//
+// A missing file is reported through exists=false so callers can fall back to
+// organization defaults for plans that never saved settings. A file that
+// exists but is empty or unparseable is an error: treating it as missing
+// silently switches the plan to the default cloud model pack and sends the
+// plan context to a provider the user did not choose.
+func readPlanSettingsFile(path string) (settings *shared.PlanSettings, exists bool, err error) {
+	bytes, err := os.ReadFile(path)
+
+	if os.IsNotExist(err) {
+		return nil, false, nil
+	} else if err != nil {
+		return nil, true, fmt.Errorf("error reading settings file: %v", err)
+	}
+
+	if len(bytes) == 0 {
+		return nil, true, fmt.Errorf("plan settings file %s is empty; refusing to fall back to default settings (delete the file to reset this plan to the organization defaults)", path)
+	}
+
+	err = json.Unmarshal(bytes, &settings)
+
+	if err != nil {
+		return nil, true, fmt.Errorf("error unmarshalling settings from %s: %v", path, err)
+	}
+
+	if settings == nil {
+		return nil, true, fmt.Errorf("plan settings file %s does not contain a settings object", path)
+	}
+
+	return settings, true, nil
+}
+
+// writeFileAtomic replaces path with data by writing a temporary file in the
+// same directory and renaming it into place, so an interrupted write cannot
+// leave a truncated settings file behind.
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return err
+	}
+
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
+
+	if err != nil {
+		return err
+	}
+
+	tmpPath := tmp.Name()
+
+	defer os.Remove(tmpPath)
+
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return err
+	}
+
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
+
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+
+	if err := os.Chmod(tmpPath, perm); err != nil {
+		return err
+	}
+
+	return os.Rename(tmpPath, path)
+}
+
 func GetPlanSettings(plan *Plan) (settings *shared.PlanSettings, err error) {
 	planDir := getPlanDir(plan.OrgId, plan.Id)
 	settingsPath := filepath.Join(planDir, "settings.json")
@@ -29,9 +103,13 @@ func GetPlanSettings(plan *Plan) (settings *shared.PlanSettings, err error) {
 		}
 	}()
 
-	bytes, err := os.ReadFile(settingsPath)
+	fileSettings, exists, err := readPlanSettingsFile(settingsPath)
 
-	if os.IsNotExist(err) || len(bytes) == 0 {
+	if err != nil {
+		return nil, err
+	}
+
+	if !exists {
 		log.Printf("GetPlanSettings - no settings file found for plan %s - checking org defaults", plan.Id)
 		// see if org has default settings
 		defaultSettings, err := GetOrgDefaultSettings(plan.OrgId)
@@ -54,17 +132,11 @@ func GetPlanSettings(plan *Plan) (settings *shared.PlanSettings, err error) {
 			ModelPackName: shared.DefaultModelPack.Name,
 		}
 		return settings, nil
-	} else if err != nil {
-		return nil, fmt.Errorf("error reading settings file: %v", err)
 	}
 
 	log.Printf("GetPlanSettings - settings found in file")
 
-	err = json.Unmarshal(bytes, &settings)
-
-	if err != nil {
-		return nil, fmt.Errorf("error unmarshalling settings: %v", err)
-	}
+	settings = fileSettings
 
 	return settings, nil
 }
@@ -88,7 +160,7 @@ func StorePlanSettings(plan *Plan, settings shared.PlanSettings) error {
 		return fmt.Errorf("error marshalling settings: %v", err)
 	}
 
-	err = os.WriteFile(settingsPath, bytes, 0644)
+	err = writeFileAtomic(settingsPath, bytes, 0644)
 
 	if err != nil {
 		return fmt.Errorf("error writing settings file: %v", err)
